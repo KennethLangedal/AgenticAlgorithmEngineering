@@ -25,11 +25,27 @@ Every row of every call checked against a long double reference.
    L1 buffer (gathers from the buffer) and popcount-based descriptor generation with a forward row walk
    instead of a binary search per row start (verified bit-identical to the original arrays) cut
    preparation by about 70 percent: -3 percent overall.
-4. **Use a summation-order tolerance that includes gradual underflow.** Chained power-iteration inputs make
+4. **Load-balance by dynamic chunks, not CSR5's static tile split.** CSR5 gives each thread an equal tile
+   count, but tile cost varies a lot (x locality, empty rows); the slowest thread ran 1.6x the mean. Splitting
+   the tiles into 8 contiguous chunks per thread, `schedule(dynamic,1)`, with one calibrator slot per chunk
+   (the calibrator handles a row split across chunks exactly like one split across threads): -6 percent overall,
+   the largest single gain. Threads also walk the matrix together, sharing the x window in L3; finer chunks
+   or affinity-preserving work stealing lost that sharing and were not better.
+5. **On a latency-bound gather kernel, count uops on the step's critical path, not work.** Tiles containing
+   empty rows translate every scatter index with a 16-wide gather from an offset table; scattering into a
+   per-thread L1 buffer in compact numbering and expanding once per tile made the matrix with 12 percent
+   empty rows 1.9x faster. Issuing each step's x gather and multiply 9 steps ahead of the segmented-sum logic
+   (products kept in registers, mul + add instead of fma) gave -3 to -5 percent on social graphs: a CSR5 tile
+   (~600 uops) is larger than the 224-entry ROB, so few gathers are in flight. Hoisting all 20 gathers spills
+   and loses; a window of about 10 was best and never worse.
+6. **Fork/join per call matters for small matrices.** Moving the empty-row zeroing from its own
+   `omp parallel for` into the compute region (`omp for nowait`) gave -5 percent on 0.6-3M nonzero matrices.
+7. **Use a summation-order tolerance that includes gradual underflow.** Chained power-iteration inputs make
    some x entries tiny or subnormal; a tolerance of 2 (gamma(k) sum|a x| + k 2^-1075) per row avoids false
    alarms while still catching any missing or duplicated term.
 
-Overall (after correctness fixes): 0.920 of the faithful baseline's time, every matrix family faster.
+Overall (after correctness fixes): 0.835 of the faithful baseline's time after 20 experiments, every matrix
+family faster (nonsym 0.74, small 0.75, mesh 0.77, social 0.82, fem 0.86, web 0.89, road 0.91, shuffled 0.93).
 
 ## What Didn't Work
 
@@ -49,6 +65,14 @@ Overall (after correctness fixes): 0.920 of the faithful baseline's time, every 
   faster on shuffled and mesh matrices, but the two permutation gathers per call (x in, y out: about n + m
   random line reads) cost as much as they saved unless the average degree is well above 6; serial BFS also
   costs 10-25 calls. Only worthwhile for few matrices.
+
+- **Removing the per-step scatter of CSR5's segmented sum.** It is the remaining per-step overhead (replacing it
+  by a plain store bounds the gain at 4-8 percent on short-row matrices), but (a) executing the scatter block
+  branch-free costs 8-19 percent (an empty-mask scatter is not free), (b) scattering into L1 and copying
+  contiguously to y gains nothing (y must be written anyway), and (c) one vector store per step plus a per-lane
+  bit walk at tile end costs 12-21 percent: the data-dependent loop exits mispredict about 8 times per tile, and
+  each mispredict also discards the gathers issued ahead.
+- **Two accumulators in fast-track tiles** (rows longer than a tile): no effect.
 
 ## Environment
 
