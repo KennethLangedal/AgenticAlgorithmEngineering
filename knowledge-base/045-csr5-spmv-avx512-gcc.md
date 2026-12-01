@@ -1,0 +1,57 @@
+# Speeding up CSR5 SpMV (AVX-512, double) after porting it from ICC/Xeon Phi to g++ on a Xeon
+
+## Problem
+
+Sparse matrix-vector multiplication y = Ax in double precision with the CSR5 format (Liu & Vinter),
+AVX-512 code path, originally written for ICC on Xeon Phi (KNL), ported to `g++ -O3 -march=native -fopenmp`
+and run on a 16-core Cascade Lake Xeon (6-channel DDR4, 22 MiB L3). Metric: per matrix, preparation
+(CSR -> CSR5 conversion) plus 100 chained calls (each input is the previous normalized output, vectors in the
+original numbering); geometric mean of time(candidate)/time(baseline) over 33 matrices (FEM, meshes, road
+networks, web and social graphs, randomly permuted variants, nonsymmetric variants), 0.6M to 524M nonzeros.
+Every row of every call checked against a long double reference.
+
+## What Worked
+
+1. **Check the port for silently ignored compiler pragmas.** g++ ignores ICC's `#pragma unroll(N)` and
+   `#pragma simd` (only `-Wunknown-pragmas` reports them). Replacing them with `#pragma GCC unroll N` in the
+   per-tile loop made the tile's bit shifts and load/permute alternation compile-time constants: -2 percent
+   overall, up to -10 percent on small matrices.
+2. **Per-tile instruction count matters even for "bandwidth-bound" SpMV.** The kernel reached only about 50
+   percent of read-only STREAM on average; replacing the cross-lane segmented sum (inclusive prefix scan
+   followed by a difference) by a 3-step masked segmented suffix sum and raising the tile height sigma from
+   12 (tuned for KNL) to 20 (the largest that keeps one descriptor word per lane) each gave 1-3 percent.
+3. **Preparation code ported from a KNL/GPU style is full of runtime divisions and per-bit loops.** With
+   sigma as a compile-time constant, a fused one-pass in-place transpose of indices and values through an
+   L1 buffer (gathers from the buffer) and popcount-based descriptor generation with a forward row walk
+   instead of a binary search per row start (verified bit-identical to the original arrays) cut
+   preparation by about 70 percent: -3 percent overall.
+4. **Use a summation-order tolerance that includes gradual underflow.** Chained power-iteration inputs make
+   some x entries tiny or subnormal; a tolerance of 2 (gamma(k) sum|a x| + k 2^-1075) per row avoids false
+   alarms while still catching any missing or duplicated term.
+
+Overall (after correctness fixes): 0.920 of the faithful baseline's time, every matrix family faster.
+
+## What Didn't Work
+
+- **The faithful CSR5 AVX-512 code is incorrect in three ways** that a single-call, pre-zeroed-y benchmark
+  hides: the per-thread calibrator is not reset between calls (the AVX2 version resets it), empty rows are never
+  written, and nnz = 0 with m > 0 crashes. Its prefix-sum-difference segmented sum also loses tiny row sums next
+  to large ones (cancellation, wrong far beyond rounding). Test chained calls with a NaN-filled y.
+- **16-bit column-index compression per tile** (per-lane base + uint16 delta when the span fits): traffic -14
+  percent on compressible tiles but only -1 percent time; the kernel is latency/concurrency-bound at 16 threads
+  (IPC 0.4, sublinear scaling from 8 to 16 threads), and the extra per-tile work cost 2-5 percent on matrices
+  with incompressible tiles. Net loss.
+- **Software prefetch of x for a later tile**: neutral at best, up to 30 percent slower; for scattered x the
+  memory system is already saturated with 64-byte lines.
+- **Transparent huge pages (MADV_COLLAPSE)**: dTLB miss rate was 33 percent, but huge pages sped calls up only
+  3-5 percent while collapsing cost more than that over 100 calls.
+- **Reordering (BFS/Cuthill-McKee) when vectors must stay in the original numbering**: reordered calls were 2-4x
+  faster on shuffled and mesh matrices, but the two permutation gathers per call (x in, y out: about n + m
+  random line reads) cost as much as they saved unless the average degree is well above 6; serial BFS also
+  costs 10-25 calls. Only worthwhile for few matrices.
+
+## Environment
+
+C++17, g++ 13.3, OpenMP, AVX-512 (Xeon Silver 4216, 16 cores, OMP_PLACES=cores, OMP_PROC_BIND=close).
+Read-only STREAM 100 GB/s, Triad 71 GB/s. Baseline reached 16-81 percent of read-only STREAM depending on the
+matrix family.
